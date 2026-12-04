@@ -1,0 +1,5 @@
+numpy==2.5.2
+PyQt5==5.15.11
+matplotlib==3.11.2
+opencv-python==5.0.0.93
+pypylon==26.8

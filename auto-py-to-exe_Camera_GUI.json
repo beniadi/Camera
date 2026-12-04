@@ -1,0 +1,27 @@
+{
+ "version": "auto-py-to-exe-configuration_v1",
+ "pyinstallerOptions": [
+  {"optionDest": "noconfirm", "value": true},
+  {"optionDest": "filenames", "value": "Camera_GUI.py"},
+  {"optionDest": "onefile", "value": true},
+  {"optionDest": "console", "value": false},
+  {"optionDest": "name", "value": "Camera_GUI"},
+  {"optionDest": "clean_build", "value": true},
+  {"optionDest": "hiddenimports", "value": "i18n"},
+  {"optionDest": "hiddenimports", "value": "i18n_ko"},
+  {"optionDest": "hiddenimports", "value": "gui_common"},
+  {"optionDest": "hiddenimports", "value": "matplotlib.backends.backend_qtagg"},
+  {"optionDest": "hiddenimports", "value": "matplotlib.backends.backend_agg"},
+  {"optionDest": "hiddenimports", "value": "PyQt5.QtSvg"},
+  {"optionDest": "collect_all", "value": "pypylon"},
+  {"optionDest": "excludes", "value": "tkinter"},
+  {"optionDest": "excludes", "value": "PyQt6"},
+  {"optionDest": "excludes", "value": "PySide2"},
+  {"optionDest": "excludes", "value": "PySide6"},
+  {"optionDest": "excludes", "value": "IPython"}
+ ],
+ "nonPyinstallerOptions": {
+  "increaseRecursionLimit": true,
+  "manualArguments": ""
+ }
+}
