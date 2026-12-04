@@ -10,9 +10,11 @@ Camera_GUI.py - GUI for a Basler camera (pypylon).
   * Burst shoot: exposures Start .. End, linear (Start + k*Interval) or log
     spaced (N exposures), F averaged frames; for every exposure
         connect -> set exposure -> capture F frames -> disconnect -> save
-    plus, per burst, a CSV (exposure, gain, mean, std, max, saturated - of the
-    frame and of the ROI), a plot of mean vs exposure (PNG) and the camera
-    settings (.pfs)
+    each burst in its own subfolder Burst_<n>_<HHMMSS> of the save folder;
+    plus, per burst (each switched on / off in Settings -> Burst Analysis), a
+    CSV (exposure, gain, mean, std, max, p99.9, saturated - of the frame and of
+    the ROI), one plot per statistic (mean / max / p99.9 vs exposure, the
+    whole frame and the ROI in the same plot) and the camera settings (.pfs)
   * Live preview (always the whole frame): an ROI drawn with the left mouse
     button opens a window with the ROI enlarged; stats and histogram are then of
     the ROI; saturated pixels marked red
@@ -24,7 +26,10 @@ commands to it and receives frames / status through Qt signals.
 """
 from __future__ import annotations
 
+import contextlib
 import csv
+import io
+import math
 import os
 import queue
 import sys
@@ -78,16 +83,38 @@ DEFAULTS = {
     "burst_format": "PNG",
     "image_folder": "",          # "" = the suggested folder Result/Images/YYMMDD
     "mark_saturated": True,
+    "save_pfs": True,            # camera settings (.pfs) next to every capture / burst
+    # Settings -> Burst Analysis: what is made from a burst besides its images
+    "burst_csv": True,           # burst_<time>.csv: exposure, gain, statistics per image
+    "plot_mean": True,           # burst_<time>_mean.png (whole frame + ROI)
+    "plot_max": True,            # burst_<time>_max.png
+    "plot_pct": True,            # burst_<time>_p99.9.png
+    "burst_percentile": 99.9,    # the percentile of the CSV column and of its plot
     "language": "en",
 }
 
 PANEL_W = 330
+CAPTURE_OK = "✓ Saved"           # the Capture button for a moment after a capture
+CAPTURE_FAIL = "✗ Not saved"
 SAT_RGB = (220, 38, 38)          # saturated pixels in the preview (#dc2626)
 
 
 def suggested_folder(day: datetime | None = None) -> str:
     day = day or datetime.now()
     return os.path.join(APP_DIR, "Result", "Images", day.strftime("%y%m%d"))
+
+
+def next_burst_folder(parent: str, when: datetime | None = None) -> str:
+    """parent/Burst_N_HHMMSS for a new burst (HHMMSS = start time, the same as in
+    the burst's file names): N = 1 + the highest Burst_N.. already in parent (so
+    numbers are never reused, even after a folder was deleted)."""
+    n = 0
+    if os.path.isdir(parent):
+        for d in os.listdir(parent):
+            num = d[6:].split("_")[0]
+            if d.startswith("Burst_") and num.isdigit() and os.path.isdir(os.path.join(parent, d)):
+                n = max(n, int(num))
+    return os.path.join(parent, "Burst_%d_%s" % (n + 1, (when or datetime.now()).strftime("%H%M%S")))
 
 
 def exposure_list(start: float, end: float, spacing: str, interval: float = 0.0, count: int = 0) -> list:
@@ -154,32 +181,117 @@ def crop(img: np.ndarray, roi):
     return img[y0:y1, x0:x1]
 
 
-def frame_stats(frames: list, full: int) -> dict:
-    """mean (of the frame means), std of the frame means, max, saturated %."""
+def pct_name(p: float) -> str:
+    """99.9 -> 'p99.9' (file names, CSV header)."""
+    return "p%g" % p
+
+
+def frame_stats(frames: list, avg: np.ndarray, full: int, pct: float) -> dict:
+    """Statistics of one exposure of a burst.
+    mean / std: mean of the frame means and their std (frame to frame);
+    max / pct: of the AVERAGED image avg, so averaging frames makes them steadier;
+    sat: share of pixels at full scale in the raw frames (a pixel clipped in one
+    frame makes the average wrong even when the average is below full scale)."""
     means = [float(f.mean()) for f in frames]
     return {"mean": float(np.mean(means)),
             "std": float(np.std(means, ddof=1)) if len(means) > 1 else 0.0,
-            "max": int(max(int(f.max()) for f in frames)),
+            "max": float(avg.max()),
+            "pct": float(np.percentile(avg, pct)),
             "sat": float(np.mean([100.0 * np.count_nonzero(f >= full) / f.size for f in frames]))}
 
 
-def save_burst_plot(path: str, rows: list, has_roi: bool, full: int, log_x: bool):
-    """Mean intensity vs exposure time of a burst (gui_common plot format, 300 dpi)."""
+# the burst plots: (settings key, stat, file suffix, y label); one file per stat,
+# the whole frame and the ROI in the same plot
+BURST_PLOTS = (("plot_mean", "mean", "mean", "mean intensity (DN)"),
+               ("plot_max", "max", "max", "max intensity (DN)"),
+               ("plot_pct", "pct", None, "%s percentile intensity (DN)"))
+
+
+BURST_DISCARD = 1      # frames thrown away at the start of each burst grab (first frame is off)
+SAT_LIMIT = 0.001     # % of pixels at full scale still counted as "not saturated" (hot pixels)
+
+
+def log_axis_ticks(axis, values):
+    """Readable labels on a log axis instead of only 10^1, 10^2: plain numbers at
+    the measured values when the range is under a decade (and there are not too
+    many), else at 1-2-5 x 10^k."""
+    from matplotlib.ticker import FixedLocator, FuncFormatter, NullFormatter
+    lo, hi = min(values), max(values)
+    if lo <= 0:
+        return
+    vals = sorted(set(round(v, 1) for v in values))
+    if hi / lo < 10 and len(vals) <= 12:
+        ticks = vals
+    else:
+        k0, k1 = math.floor(math.log10(lo)), math.ceil(math.log10(hi))
+        ticks = [m * 10.0 ** k for k in range(k0, k1 + 1) for m in (1, 2, 5)
+                 if lo / 1.05 <= m * 10.0 ** k <= hi * 1.05]
+    axis.set_major_locator(FixedLocator(ticks))
+    axis.set_major_formatter(FuncFormatter(lambda v, _: "%g" % v))
+    axis.set_minor_formatter(NullFormatter())
+
+
+OPT_COLOR = "#16a34a"
+HIST_TOP = "#eb6834"    # the brightest pixels above the percentile in the live histogram
+
+
+def hist_percentile(counts: np.ndarray, pct: float) -> float:
+    """The pct-th percentile of the pixels behind a histogram (bin i = value i),
+    the same value as np.percentile(pixels, pct) (linear interpolation)."""
+    cdf = np.cumsum(counts)
+    total = int(cdf[-1])
+    if total == 0:
+        return 0.0
+    r = pct / 100.0 * (total - 1)                     # rank in the sorted pixels
+    lo = int(np.searchsorted(cdf, math.floor(r) + 1))
+    hi = int(np.searchsorted(cdf, math.ceil(r) + 1))
+    return lo + (hi - lo) * (r - math.floor(r))
+
+
+def optimum_row(rows: list, has_roi: bool):
+    """The burst row with the longest exposure that is not saturated (ROI if
+    there is one, else the whole frame); None when every exposure saturates."""
+    area = "roi" if has_roi else "frame"
+    ok = [r for r in rows if r[area]["sat"] <= SAT_LIMIT]
+    return max(ok, key=lambda r: r["exposure_read"]) if ok else None
+
+
+def save_burst_plot(path: str, rows: list, has_roi: bool, stat: str, ylabel: str, full: int, log_x: bool):
+    """One statistic (mean / max / pct) vs exposure time (gui_common plot format,
+    300 dpi): the whole frame and, with an ROI, the ROI in the same plot (legend
+    under it).  The mean carries the frame-to-frame std as error bar.
+    The optimum exposure is marked: the longest one whose raw frames are not
+    saturated (at most SAT_LIMIT % of pixels at full scale) in the ROI, or in the
+    whole frame without an ROI - the brightest image that is still valid."""
     fig = new_figure(FIG_SAVE_W, FIG_SAVE_H, FIG_SAVE_DPI)
     ax = fig.add_subplot(111)
     x = [r["exposure_read"] for r in rows]
-    series = [("frame", "frame")] + ([("ROI", "roi")] if has_roi else [])
-    for i, (label, key) in enumerate(series):
-        y = [r[key]["mean"] for r in rows]
-        e = [r[key]["std"] for r in rows]
+    series = [("whole frame", "frame")] + ([("ROI", "roi")] if has_roi else [])
+    for i, (label, area) in enumerate(series):
+        y = [r[area][stat] for r in rows]
         st = series_style(i, len(x), len(series))
         st["markevery"] = 1                      # every point is a measurement
+        e = [r[area]["std"] for r in rows] if stat == "mean" else []
         ax.errorbar(x, y, yerr=e if any(e) else None, capsize=2, elinewidth=0.8, label=label, **st)
     fig_rule(ax, full, "full scale", axis="y")
     if log_x:
         ax.set_xscale("log")
     ax.set_ylim(0, full * 1.08)
-    fig_axes(ax, "exposure time (µs)", "mean intensity (DN)")
+    fig_axes(ax, "exposure time (µs)", ylabel)
+    if log_x:
+        log_axis_ticks(ax.xaxis, x)
+    opt = optimum_row(rows, has_roi)
+    if opt is not None:
+        area = "roi" if has_roi else "frame"
+        xo, yo = opt["exposure_read"], opt[area][stat]
+        ax.axvline(xo, color=OPT_COLOR, lw=1.0, ls=":", zorder=1)
+        ax.plot([xo], [yo], "o", ms=10, mfc="none", mec=OPT_COLOR, mew=1.6, zorder=5)
+        ax.get_xlim()                                    # settle the autoscaled limits
+        right = ax.transAxes.inverted().transform(ax.transData.transform((xo, yo)))[0] > 0.6
+        ax.annotate("optimum: %g µs\n%.0f DN, not saturated" % (round(xo, 1), yo), (xo, yo),
+                    (-10 if right else 10, -28), textcoords="offset points", ha="right" if right else "left",
+                    fontsize=8, fontweight="bold", color=OPT_COLOR,
+                    bbox=dict(boxstyle="round,pad=0.25", fc="white", ec=OPT_COLOR, lw=0.6, alpha=0.9))
     if has_roi:
         h, l = ax.get_legend_handles_labels()
         fig_legend(fig, h, l, FIG_SAVE_W)
@@ -217,13 +329,14 @@ class CameraWorker(QThread):
     message = pyqtSignal(str)
     burst_progress = pyqtSignal(int, int)       # done, total (exposures)
     burst_finished = pyqtSignal(str, int, int, bool)  # folder, saved, total, cancelled
+    capture_done = pyqtSignal(bool, str)        # saved?, path (or the reason it was not)
 
     def __init__(self):
         super().__init__()
         self._q: queue.Queue = queue.Queue()
         self._quit = threading.Event()
         self.cancel_burst = threading.Event()
-        self._capture = None             # (folder, fmt) of a pending single capture
+        self._capture = None             # (folder, fmt, pfs) of a pending single capture
         self.cam = None
         self.s = {"device_serial": "", "pixel_format": "Mono8", "exposure_us": 1000.0,
                   "auto_exposure": False, "gain_db": 0.0, "auto_gain": False}
@@ -274,9 +387,9 @@ class CameraWorker(QThread):
             finally:
                 res.Release()
             if self._capture is not None:
-                folder, fmt = self._capture
+                folder, fmt, pfs = self._capture
                 self._capture = None
-                self._save_capture(img, folder, fmt)
+                self._save_capture(img, folder, fmt, pfs)
             n_frames += 1
             now = time.time()
             if now - t_fps >= 1.0:
@@ -420,14 +533,15 @@ class CameraWorker(QThread):
         self.connected_changed.emit(True, info)
         self.message.emit("Connected: %s (%s)" % (info["model"], info["serial"]))
 
-    def _cmd_capture(self, folder: str, fmt: str):
+    def _cmd_capture(self, folder: str, fmt: str, pfs: bool = True):
         """Save the next live frame (normal shoot, current settings)."""
         if not self._grabbing():
             self.message.emit("Connect the camera first")
+            self.capture_done.emit(False, "Connect the camera first")
             return
-        self._capture = (folder, fmt)
+        self._capture = (folder, fmt, pfs)
 
-    def _save_capture(self, img, folder, fmt):
+    def _save_capture(self, img, folder, fmt, pfs=True):
         exp = self._read_values().get("exposure_us", self.s["exposure_us"])
         name = "%s_exp%sus%s" % (datetime.now().strftime("%y%m%d_%H%M%S"), fmt_name(exp),
                                  ".tif" if fmt == "TIFF" else ".png")
@@ -437,9 +551,12 @@ class CameraWorker(QThread):
             save_image(path, img)
         except Exception as e:
             self.message.emit("Save %s failed: %s" % (name, e))
+            self.capture_done.emit(False, str(e))
             return
-        self._save_pfs(os.path.splitext(path)[0] + ".pfs")
+        if pfs:
+            self._save_pfs(os.path.splitext(path)[0] + ".pfs")
         self.message.emit("Saved %s" % os.path.basename(path))
+        self.capture_done.emit(True, path)
 
     def _cmd_disconnect(self):
         was = self.cam is not None
@@ -461,7 +578,13 @@ class CameraWorker(QThread):
         self.readback.emit(self._read_values())
 
     def _cmd_burst(self, settings: dict, exposures_us: list, frames: int, fmt: str, folder: str,
-                   roi, log_x: bool):
+                   roi, log_x: bool, pfs: bool = True, analysis: dict | None = None):
+        """analysis: which outputs (Settings -> Burst Analysis): burst_csv, plot_mean,
+        plot_max, plot_pct (True / False) and pct (the percentile, e.g. 99.9)."""
+        an = dict(burst_csv=True, plot_mean=True, plot_max=True, plot_pct=True, pct=99.9)
+        an.update(analysis or {})
+        pct = float(an["pct"])
+        do_stats = any(an[k] for k in ("burst_csv", "plot_mean", "plot_max", "plot_pct"))
         self.s.update(settings)
         self.cancel_burst.clear()
         resume_live = self.cam is not None
@@ -469,15 +592,18 @@ class CameraWorker(QThread):
         if resume_live:
             self.connected_changed.emit(False, {})
 
-        stamp = datetime.now().strftime("%y%m%d_%H%M%S")
+        start = datetime.now()
+        stamp = start.strftime("%y%m%d_%H%M%S")
         ext = ".tif" if fmt == "TIFF" else ".png"
         frames = max(1, int(frames))
         total, saved = len(exposures_us), 0
         full = (1 << PIXEL_BITS.get(self.s["pixel_format"], 8)) - 1
         digits = max(2, len(str(total)))
         try:
+            folder = next_burst_folder(folder, start)   # every burst in its own Burst_N_HHMMSS
             os.makedirs(folder, exist_ok=True)
-            fh = open(os.path.join(folder, "burst_%s.csv" % stamp), "w", newline="", encoding="utf-8-sig")
+            fh = (open(os.path.join(folder, "burst_%s.csv" % stamp), "w", newline="", encoding="utf-8-sig")
+                  if an["burst_csv"] else contextlib.nullcontext(io.StringIO()))
         except Exception as e:
             self.message.emit("Save folder not usable: %s" % e)
             self.burst_finished.emit(folder, 0, total, False)
@@ -487,14 +613,17 @@ class CameraWorker(QThread):
         self.message.emit("Burst: %d images to %s" % (total, folder))
         self.burst_progress.emit(0, total)
 
-        rows, pfs_saved = [], False
-        with fh:
-            wr = csv.writer(fh)
+        rows, pfs_saved = [], not pfs
+        pn = pct_name(pct)
+        with fh as f_csv:
+            wr = csv.writer(f_csv)
             head = ["index", "exposure set [µs]", "exposure read [µs]", "gain [dB]", "pixel format",
-                    "averaged frames", "mean [DN]", "frame mean std [DN]", "max [DN]", "saturated [%]"]
+                    "averaged frames", "mean [DN]", "frame mean std [DN]", "max [DN]", "%s [DN]" % pn,
+                    "saturated [%]"]
             if roi:
                 head += ["ROI x [px]", "ROI y [px]", "ROI width [px]", "ROI height [px]",
-                         "ROI mean [DN]", "ROI frame mean std [DN]", "ROI max [DN]", "ROI saturated [%]"]
+                         "ROI mean [DN]", "ROI frame mean std [DN]", "ROI max [DN]", "ROI %s [DN]" % pn,
+                         "ROI saturated [%]"]
             wr.writerow(head + ["file"])
             for i, exp in enumerate(exposures_us, 1):
                 if self.cancel_burst.is_set() or self._quit.is_set():
@@ -509,14 +638,18 @@ class CameraWorker(QThread):
                     if not pfs_saved:
                         self._save_pfs(os.path.join(folder, "burst_%s.pfs" % stamp))
                         pfs_saved = True
-                    self.cam.StartGrabbingMax(frames)
-                    for _k in range(frames):
+                    # the first frame after the grab starts is not like the others
+                    # (measured: brighter or darker by up to 30 %, partly saturated):
+                    # grab BURST_DISCARD extra frames and throw them away
+                    self.cam.StartGrabbingMax(frames + BURST_DISCARD)
+                    for k in range(frames + BURST_DISCARD):
                         res = self.cam.RetrieveResult(int(exp / 1000.0) + 5000,
                                                       pylon.TimeoutHandling_ThrowException)
                         try:
                             if not res.GrabSucceeded():
                                 raise RuntimeError(res.GetErrorDescription())
-                            imgs.append(res.Array.copy())
+                            if k >= BURST_DISCARD:
+                                imgs.append(res.Array.copy())
                         finally:
                             res.Release()
                 except Exception as e:
@@ -543,26 +676,36 @@ class CameraWorker(QThread):
                     self.message.emit("Save %s failed: %s" % (name, e))
                     continue
                 saved += 1
-                st = frame_stats(imgs, full)
-                row = {"exposure_read": exp_read, "frame": st}
-                line = [i, "%.3f" % exp, "%.3f" % exp_read, "%.3f" % vals.get("gain_db", float("nan")),
-                        self.s["pixel_format"], frames, "%.3f" % st["mean"], "%.3f" % st["std"],
-                        st["max"], "%.4f" % st["sat"]]
-                if roi:
-                    rs = frame_stats([crop(f, roi) for f in imgs], full)
-                    row["roi"] = rs
-                    line += [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]), "%.3f" % rs["mean"],
-                             "%.3f" % rs["std"], rs["max"], "%.4f" % rs["sat"]]
-                wr.writerow(line + [name])
-                fh.flush()
-                rows.append(row)
+                if do_stats:
+                    st = frame_stats(imgs, avg, full, pct)
+                    row = {"exposure_read": exp_read, "frame": st}
+                    line = [i, "%.3f" % exp, "%.3f" % exp_read, "%.3f" % vals.get("gain_db", float("nan")),
+                            self.s["pixel_format"], frames, "%.3f" % st["mean"], "%.3f" % st["std"],
+                            "%.3f" % st["max"], "%.3f" % st["pct"], "%.4f" % st["sat"]]
+                    if roi:
+                        rs = frame_stats([crop(f, roi) for f in imgs], crop(avg, roi), full, pct)
+                        row["roi"] = rs
+                        line += [int(roi[0]), int(roi[1]), int(roi[2]), int(roi[3]), "%.3f" % rs["mean"],
+                                 "%.3f" % rs["std"], "%.3f" % rs["max"], "%.3f" % rs["pct"],
+                                 "%.4f" % rs["sat"]]
+                    wr.writerow(line + [name])
+                    f_csv.flush()
+                    rows.append(row)
                 self.frame_ready.emit(shown, {"pixel_format": self.s["pixel_format"],
                                                  "burst": (i, total, exp_read)})
                 self.burst_progress.emit(i, total)
 
-        if rows:
+        # one plot per statistic: burst_<time>_mean.png, _max.png, _p99.9.png,
+        # each with the whole frame and (if drawn) the ROI
+        for key, stat, suffix, ylabel in BURST_PLOTS:
+            if not rows or not an[key]:
+                continue
+            suffix = suffix or pn
+            if "%s" in ylabel:
+                ylabel = ylabel % (pn[1:] + "th")
             try:
-                save_burst_plot(os.path.join(folder, "burst_%s_mean.png" % stamp), rows, bool(roi), full, log_x)
+                save_burst_plot(os.path.join(folder, "burst_%s_%s.png" % (stamp, suffix)),
+                                rows, bool(roi), stat, ylabel, full, log_x)
             except Exception as e:
                 self.message.emit("Plot not saved: %s" % e)
         cancelled = self.cancel_burst.is_set()
@@ -668,9 +811,25 @@ class ImageView(QWidget):
         self._drag = None                 # ROI start (image px) while drawing
         self._drag_now = None
         self.roi = None
+        self._flash = 0.0                 # white shutter flash over the image, 1 -> 0
+        self._flash_timer = QTimer(self)
+        self._flash_timer.setInterval(16)
+        self._flash_timer.timeout.connect(self._fade_flash)
         self.setMinimumSize(240, 180)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.setCursor(Qt.CrossCursor)
+
+    def flash(self):
+        """A short white flash over the image, like a camera shutter (~0.3 s)."""
+        self._flash = 1.0
+        self._flash_timer.start()
+        self.update()
+
+    def _fade_flash(self):
+        self._flash = max(0.0, self._flash - 0.055)
+        if self._flash <= 0.0:
+            self._flash_timer.stop()
+        self.update()
 
     def set_placeholder(self, text):
         self._placeholder = text
@@ -715,6 +874,9 @@ class ImageView(QWidget):
         p.setRenderHint(QPainter.SmoothPixmapTransform, s < 1.0)
         p.drawPixmap(QRectF(ox, oy, self._pix.width() * s, self._pix.height() * s), self._pix,
                      QRectF(0, 0, self._pix.width(), self._pix.height()))
+        if self._flash > 0.0:
+            p.fillRect(QRectF(ox, oy, self._pix.width() * s, self._pix.height() * s),
+                       QColor(255, 255, 255, int(220 * self._flash)))
         roi = self.roi
         if self._drag is not None and self._drag_now is not None:
             roi = self._rect_from(self._drag, self._drag_now)
@@ -875,14 +1037,23 @@ the ROI window goes back to the whole frame.</li>
 <li><b>saturated</b>: share of pixels at full scale (255 for Mono8, 4095 for Mono12) -
 green when there is none, red when there is one or more. <b>Mark saturated</b> paints
 those pixels red in the image.</li>
-<li>The histogram has a log scale, so a few pixels at low or high intensity still show.</li>
+<li>The histogram has a log scale, so a few pixels at low or high intensity still show.
+The orange dashed line is the percentile of the burst analysis (p99.9: 99.9 % of the pixels
+are at or below it); the orange area right of it is the brightest 0.1 %. The red line on the
+right is saturation. The percentile shows how bright the bright part is; it does not detect
+saturation (up to 0.1 % of the pixels can be saturated while p99.9 is still below full scale).
+For saturation watch <b>saturated %</b> under the image: keep it at 0.00 %.</li>
 </ul>
 <h3>3. Save</h3>
 <p><b>Save to</b>: the folder for every image (suggested: Result/Images/YYMMDD in the
 program folder). <b>Change</b> chooses another folder; File &rarr; Reset Image Folder goes
 back to the suggested one; a click on the folder name opens it.
 <b>Capture</b> saves one image from the live stream with the current settings as
-<i>YYMMDD_HHMMSS_exp&lt;µs&gt;us</i>, and the camera settings next to it (.pfs).</p>
+<i>YYMMDD_HHMMSS_exp&lt;µs&gt;us</i>, and the camera settings next to it (.pfs) - switched
+on or off in Settings &rarr; Save Camera Settings (.pfs) with Images.
+When the image is on the disk the button turns green (<b>&#10003; Saved</b>) for a second and the
+preview flashes white; red (<b>&#10007; Not saved</b>) means it was not saved - the reason is in
+the status bar and in the button's tooltip.</p>
 <h3>4. Burst shoot</h3>
 <p>For every exposure time of the burst the program connects to the camera, sets the
 exposure, captures the frames, disconnects and saves them. Auto exposure and auto gain
@@ -899,10 +1070,29 @@ average exactly (32-bit float), PNG rounds it to the camera's bit depth. The CSV
 gives the standard deviation of the frame means.</li>
 <li><b>Images</b>: one per exposure time.</li>
 </ul>
-<p>Files of one burst (same time stamp): the images, <i>burst_&lt;time&gt;.csv</i>
-(exposure set and read back, gain, mean, std, max, saturated - of the frame and of the
-ROI), <i>burst_&lt;time&gt;_mean.png</i> (mean intensity vs exposure time) and
-<i>burst_&lt;time&gt;.pfs</i> (camera settings, opens in pylon Viewer).</p>
+<p>Every burst gets its own folder in the save folder: <i>Burst_&lt;n&gt;_&lt;HHMMSS&gt;</i>,
+e.g. <i>Burst_1_103010</i>, <i>Burst_2_141522</i> - the number of the burst (counted per
+save folder, so per day with the suggested folder) and its start time. Captures stay directly
+in the save folder.</p>
+<p>Files of one burst (same time stamp): the images and, each one switched on or off in
+Settings &rarr; Burst Analysis:</p>
+<ul>
+<li><i>burst_&lt;time&gt;.csv</i>: exposure set and read back, gain, mean, std of the frame
+means, max, 99.9th percentile (p99.9) and saturated share - of the whole frame and of the ROI.</li>
+<li>one plot per statistic vs exposure time, each in its own file:
+<i>burst_&lt;time&gt;_mean.png</i>, <i>_max.png</i>, <i>_p99.9.png</i>. Each plot shows the
+<b>whole frame</b> (all pixels of the image) and, when an ROI is drawn, the <b>ROI</b>
+(only the pixels inside it) as a second line. A green circle marks the <b>optimum</b>:
+the longest exposure that is not yet saturated (in the ROI, or the whole frame without
+an ROI) - the brightest valid image. A log-spaced burst keeps readable numbers on the
+exposure axis.</li>
+</ul>
+<p><b>mean</b>: average of all pixels (a dark background pulls it down - draw an ROI on the
+bright part). <b>max</b>: the brightest pixel; <b>p99.9</b>: the value 99.9 % of the pixels
+are below - the bright part without the single odd pixel. Max and p99.9 are taken from the
+averaged image, so Averaged frames makes them steadier; saturated is counted in the raw frames.
+<i>burst_&lt;time&gt;.pfs</i>: camera settings, opens in pylon Viewer (only when Settings &rarr;
+Save Camera Settings (.pfs) with Images is on).</p>
 <h3>5. Settings</h3>
 <p>Settings &rarr; Language: English or Korean. Every setting of this window is kept
 for the next start (Config/camera_gui_settings.json).</p>
@@ -957,6 +1147,7 @@ class CameraGUI(QMainWindow):
         self.worker.message.connect(self.status)
         self.worker.burst_progress.connect(self._on_burst_progress)
         self.worker.burst_finished.connect(self._on_burst_finished)
+        self.worker.capture_done.connect(self._on_capture_done)
 
         self._build()
         self._build_menus()
@@ -1001,6 +1192,14 @@ class CameraGUI(QMainWindow):
         self.btn_capture = QPushButton("Capture")
         self.btn_capture.setToolTip("Save one image with the current camera settings")
         self.btn_capture.clicked.connect(self._capture_clicked)
+        _fit_width(self.btn_capture, ("Capture", CAPTURE_OK, CAPTURE_FAIL, "촬영", "✓ 저장됨", "✗ 저장 실패"))
+        self._capture_pending = False
+        self._capture_reset = QTimer(self)          # the button back to "Capture"
+        self._capture_reset.setSingleShot(True)
+        self._capture_reset.timeout.connect(self._capture_feedback_end)
+        self._capture_wait = QTimer(self)           # no frame came: not saved
+        self._capture_wait.setSingleShot(True)
+        self._capture_wait.timeout.connect(lambda: self._on_capture_done(False, "No image from the camera"))
         f.addRow(_right_row(self.btn_capture))
         pv.addWidget(g)
 
@@ -1143,6 +1342,36 @@ class CameraGUI(QMainWindow):
             grp.addAction(a)
             lang.addAction(a)
         m.addMenu(lang)
+        a = QAction(m)
+        a.setText("Save Camera Settings (.pfs) with Images")
+        a.setToolTip("Also save the camera settings as a .pfs file (opens in pylon Viewer)\n"
+                     "next to every captured image and once per burst")
+        a.setCheckable(True)
+        a.setChecked(bool(self.s["save_pfs"]))
+        a.toggled.connect(lambda on: self.s.update(save_pfs=on))
+        m.addAction(a)
+        m.setToolTipsVisible(True)
+
+        # what a burst makes besides its images; each one on / off
+        an = QMenu(m)
+        an.setTitle("Burst Analysis")
+        an.setToolTipsVisible(True)
+        pn = pct_name(float(self.s["burst_percentile"]))
+        for key, text, tip in (
+                ("burst_csv", "CSV File", "burst_<time>.csv: exposure set and read, gain, mean, std, max,\n"
+                                          "percentile and saturated share of every image"),
+                ("plot_mean", "Mean Intensity Plot", "burst_<time>_mean.png (whole frame and ROI)"),
+                ("plot_max", "Max Intensity Plot", "burst_<time>_max.png (whole frame and ROI)"),
+                ("plot_pct", "Percentile Plot (%s)" % pn,
+                 "burst_<time>_%s.png (whole frame and ROI)" % pn)):
+            a = QAction(an)
+            a.setText(text)
+            a.setToolTip(tip)
+            a.setCheckable(True)
+            a.setChecked(bool(self.s[key]))
+            a.toggled.connect(lambda on, k=key: self.s.update({k: on}))
+            an.addAction(a)
+        m.addMenu(an)
         mb.addMenu(m)
 
         m = QMenu(self)
@@ -1285,7 +1514,40 @@ class CameraGUI(QMainWindow):
         self.worker.post("connect", settings=self._worker_settings())
 
     def _capture_clicked(self):
-        self.worker.post("capture", folder=self.save_folder(), fmt=self.cb_fmt.currentText())
+        self._capture_reset.stop()
+        self._capture_feedback_end()
+        self._capture_pending = True
+        # no answer within 2 exposure times + 3 s: the frame did not come
+        exp_ms = self.cam_panel.values().get("exposure_us", 0) / 1000.0
+        self._capture_wait.start(int(3000 + 2 * exp_ms))
+        self.worker.post("capture", folder=self.save_folder(), fmt=self.cb_fmt.currentText(),
+                         pfs=self.s["save_pfs"])
+
+    def _on_capture_done(self, ok: bool, info: str):
+        """Feedback right on the Capture button: green "✓ Saved" and a shutter
+        flash on the preview, or red "✗ Not saved" (reason in the status bar)."""
+        if not self._capture_pending and not ok:     # a late failure: nothing to show
+            return
+        self._capture_pending = False
+        self._capture_wait.stop()
+        b = self.btn_capture
+        if ok:
+            b.setText(CAPTURE_OK)
+            b.setStyleSheet("QPushButton { background-color: #16a34a; }")
+            b.setToolTip(info)
+            self.preview.flash()
+            self._capture_reset.start(1000)
+        else:
+            b.setText(CAPTURE_FAIL)
+            b.setStyleSheet("QPushButton { background-color: #dc2626; }")
+            b.setToolTip(info)
+            self.status("Not saved: %s" % info)
+            self._capture_reset.start(2000)
+
+    def _capture_feedback_end(self):
+        self.btn_capture.setText("Capture")
+        self.btn_capture.setStyleSheet("")
+        self.btn_capture.setToolTip("Save one image with the current camera settings")
 
     def _burst_clicked(self):
         if self.bursting:
@@ -1308,7 +1570,10 @@ class CameraGUI(QMainWindow):
         self.worker.cancel_burst.clear()
         self.worker.post("burst", settings=self._worker_settings(), exposures_us=exps, frames=frames,
                          fmt=self.cb_fmt.currentText(), folder=self.save_folder(),
-                         roi=self.preview.roi, log_x=self.cb_spacing.currentText() == "Log")
+                         roi=self.preview.roi, log_x=self.cb_spacing.currentText() == "Log",
+                         pfs=self.s["save_pfs"],
+                         analysis={k: self.s[k] for k in ("burst_csv", "plot_mean", "plot_max", "plot_pct")}
+                         | {"pct": float(self.s["burst_percentile"])})
 
     # ---- worker signals ----
     def _on_devices(self, devs: list):
@@ -1417,6 +1682,9 @@ class CameraGUI(QMainWindow):
         img, bits = self._last
         n = 1 << bits
         counts = np.bincount(img.ravel(), minlength=n)[:n]
+        pct = float(self.s["burst_percentile"])
+        pv = hist_percentile(counts, pct)
+        pn = pct_name(pct)
 
         def build(fig):
             new_figure(fig=fig)
@@ -1428,9 +1696,21 @@ class CameraGUI(QMainWindow):
             y = np.maximum(counts.astype(float), floor)
             ax.set_yscale("log")
             ax.fill_between(x, y, floor, step="mid", color=C_DATA, alpha=0.25, linewidth=0)
+            # the brightest (100 - pct) % of the pixels: the part above the value the
+            # burst's percentile plot shows (where the optimum exposure is read)
+            top = x >= pv
+            ax.fill_between(x, y, floor, where=top, step="mid", color=HIST_TOP, alpha=0.55, linewidth=0)
             ax.plot(x, y, drawstyle="steps-mid", **line_style(0, colour=C_DATA, lw=1.0))
             ax.set_xlim(0, n - 1)
-            ax.set_ylim(floor, max(1, int(counts.max())) * 2.0)
+            ymax = max(1, int(counts.max())) * 2.0
+            ax.set_ylim(floor, ymax)
+            ax.axvline(pv, color=HIST_TOP, lw=1.2, ls="--")
+            ax.axvline(n - 1, color="#dc2626", lw=1.0)
+            right = pv > 0.75 * (n - 1)
+            ax.text(pv + (-0.006 if right else 0.006) * n, ymax * 0.6,
+                    "%s = %.0f DN\nbrightest %g %% →" % (pn, pv, round(100.0 - pct, 4)),
+                    ha="right" if right else "left", va="top", fontsize=8, color=HIST_TOP,
+                    fontweight="bold")
             fig_axes(ax, "intensity (DN)", "pixels")
 
         self.hist.set_builder(build)

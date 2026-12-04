@@ -31,4 +31,4 @@ auto-py-to-exe (Settings -> Import Config From JSON File). The .exe makes
 | `i18n_ko.py` | Korean texts and the Korean help page |
 | `build_exe.bat`, `build_exe.py`, `auto-py-to-exe_Camera_GUI.json` | build of the single-file .exe |
 | `Config/camera_gui_settings.json` | the settings of the last session (written on exit) |
-| `Result/Images/YYMMDD/` | default save folder for images, burst CSV, plot and `.pfs` |
+| `Result/Images/YYMMDD/` | default save folder: single captures directly in it, each burst (images, CSV, plot, `.pfs`) in its own `Burst_<n>_<HHMMSS>` (number of the burst that day + start time, e.g. `Burst_1_103010`) |
